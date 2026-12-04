@@ -22,6 +22,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"math/big"
 	"unsafe"
@@ -54,43 +55,61 @@ type pssPaddingInfo struct {
 	saltLength uint32
 }
 
+var algIDs = map[crypto.Hash][]uint16{
+	crypto.SHA256: {'S', 'H', 'A', '2', '5', '6', 0}, // BCRYPT_SHA256_ALGORITHM
+	crypto.SHA384: {'S', 'H', 'A', '3', '8', '4', 0}, // BCRYPT_SHA384_ALGORITHM
+	crypto.SHA512: {'S', 'H', 'A', '5', '1', '2', 0}, // BCRYPT_SHA512_ALGORITHM
+}
+
 func algID(hashFunc crypto.Hash) (*uint16, bool) {
-	algID, ok := map[crypto.Hash][]uint16{
-		crypto.SHA256: {'S', 'H', 'A', '2', '5', '6', 0}, // BCRYPT_SHA256_ALGORITHM
-	}[hashFunc]
-	return &algID[0], ok
+	id, ok := algIDs[hashFunc]
+	if !ok {
+		return nil, false
+	}
+	return &id[0], true
 }
 
 func rsaPadding(opts crypto.SignerOpts, flags *int) (paddingInfo unsafe.Pointer, err error) {
+	if opts == nil {
+		return nil, errors.New("signer options cannot be nil")
+	}
 	if o, ok := opts.(*rsa.PSSOptions); ok {
-		algID, ok := algID(o.HashFunc())
+		if o == nil {
+			return nil, errors.New("signer options cannot be nil")
+		}
+		alg, ok := algID(o.HashFunc())
 		if !ok {
-			err = fmt.Errorf("unsupported hash function %T", o.HashFunc())
+			err = fmt.Errorf("unsupported hash function %v", o.HashFunc())
 			return
 		}
 		saltLength := o.SaltLength
 		switch saltLength {
 		case rsa.PSSSaltLengthAuto:
-			err = fmt.Errorf("rsa.PSSSaltLengthAuto is not supported")
+			err = errors.New("rsa.PSSSaltLengthAuto is not supported")
 			return
 		case rsa.PSSSaltLengthEqualsHash:
 			saltLength = o.HashFunc().Size()
+		default:
+			if saltLength < 0 {
+				err = fmt.Errorf("invalid PSS salt length %d", saltLength)
+				return
+			}
 		}
 		paddingInfo = unsafe.Pointer(&pssPaddingInfo{
-			algID:      algID,
+			algID:      alg,
 			saltLength: uint32(saltLength),
 		})
 		*flags |= bcryptPadPSS
 		return
 	}
 
-	algID, ok := algID(opts.HashFunc())
+	alg, ok := algID(opts.HashFunc())
 	if !ok {
-		err = fmt.Errorf("unsupported hash function %T", opts.HashFunc())
+		err = fmt.Errorf("unsupported hash function %v", opts.HashFunc())
 		return
 	}
 	paddingInfo = unsafe.Pointer(&pkcs1PaddingInfo{
-		algID: algID,
+		algID: alg,
 	})
 	*flags |= bcryptPadPKCS1
 	return
@@ -147,7 +166,7 @@ func signHashInternal(priv windows.Handle, pub crypto.PublicKey, digest []byte, 
 // subset of well-supported cryptographic primitives.
 //
 // Signature algorithms: ECDSA, RSA.
-// Hash functions: SHA-256.
+// Hash functions: SHA-256, SHA-384, SHA-512.
 // RSA schemes: RSASSA-PKCS1 and RSASSA-PSS.
 //
 // https://docs.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptsignhash

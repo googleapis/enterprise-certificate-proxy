@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -202,7 +203,88 @@ func certContextToX509(ctx *windows.CertContext) (*x509.Certificate, error) {
 	return xc, nil
 }
 
-// Cred returns a Key wrapping the first valid certificate in the system store
+func isCertValid(cert *x509.Certificate, now time.Time) bool {
+	if cert == nil {
+		return false
+	}
+	return !now.Before(cert.NotBefore) && !now.After(cert.NotAfter)
+}
+
+func isLaterCert(candidate, current *x509.Certificate) bool {
+	if candidate.NotAfter.After(current.NotAfter) {
+		return true
+	}
+	return candidate.NotAfter.Equal(current.NotAfter) && candidate.NotBefore.After(current.NotBefore)
+}
+
+type certStoreOps struct {
+	findNext  func(prev *windows.CertContext) (*windows.CertContext, error)
+	keyUsage  func(ctx *windows.CertContext) uint16
+	parseX509 func(ctx *windows.CertContext) (*x509.Certificate, error)
+	findChain func(ctx *windows.CertContext) ([]*x509.Certificate, error)
+	duplicate func(ctx *windows.CertContext) *windows.CertContext
+	free      func(ctx *windows.CertContext) error
+	now       func() time.Time
+}
+
+func selectBestCert(ops certStoreOps) (*x509.Certificate, *windows.CertContext, []*x509.Certificate, error) {
+	now := ops.now()
+	var (
+		prev      *windows.CertContext
+		bestCert  *x509.Certificate
+		bestCtx   *windows.CertContext
+		bestChain []*x509.Certificate
+	)
+	for {
+		nc, err := ops.findNext(prev)
+		if err != nil {
+			if bestCtx != nil {
+				_ = ops.free(bestCtx)
+			}
+			return nil, nil, nil, fmt.Errorf("finding certificates: %w", err)
+		}
+		if nc == nil {
+			break
+		}
+		prev = nc
+		if (ops.keyUsage(nc) & signatureKeyUsage) == 0 {
+			continue
+		}
+
+		xc, err := ops.parseX509(nc)
+		if err != nil {
+			continue
+		}
+		if !isCertValid(xc, now) {
+			continue
+		}
+		if bestCert != nil && !isLaterCert(xc, bestCert) {
+			continue
+		}
+
+		machineChain, err := ops.findChain(nc)
+		if err != nil {
+			continue
+		}
+
+		dup := ops.duplicate(nc)
+		if dup == nil {
+			continue
+		}
+		if bestCtx != nil {
+			_ = ops.free(bestCtx)
+		}
+		bestCert = xc
+		bestCtx = dup
+		bestChain = machineChain
+	}
+	if bestCtx == nil {
+		return nil, nil, nil, errors.New("no valid certificate found")
+	}
+	return bestCert, bestCtx, bestChain, nil
+}
+
+// Cred returns a Key wrapping the latest valid certificate in the system store
 // matching a given issuer string.
 func Cred(issuer string, storeName string, provider string) (*Key, error) {
 	var certStore uint32
@@ -222,40 +304,42 @@ func Cred(issuer string, storeName string, provider string) (*Key, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening certificate store: %w", err)
 	}
+	closeStore := true
+	defer func() {
+		if closeStore {
+			_ = windows.CertCloseStore(store, 0)
+		}
+	}()
+
 	i, err := windows.UTF16PtrFromString(issuer)
 	if err != nil {
 		return nil, err
 	}
-	var prev *windows.CertContext
-	for {
-		nc, err := findCert(store, encodingX509ASN, 0, findIssuerStr, i, prev)
-		if err != nil {
-			return nil, fmt.Errorf("finding certificates: %w", err)
-		}
-		if nc == nil {
-			return nil, errors.New("no certificate found")
-		}
-		prev = nc
-		if (intendedKeyUsage(encodingX509ASN, nc) & signatureKeyUsage) == 0 {
-			continue
-		}
 
-		xc, err := certContextToX509(nc)
-		if err != nil {
-			continue
-		}
-
-		machineChain, err := findCertChain(nc)
-		if err != nil {
-			continue
-		}
-		return &Key{
-			cert:  xc,
-			ctx:   nc,
-			store: store,
-			chain: machineChain,
-		}, nil
+	cert, ctx, chain, err := selectBestCert(certStoreOps{
+		findNext: func(prev *windows.CertContext) (*windows.CertContext, error) {
+			return findCert(store, encodingX509ASN, 0, findIssuerStr, i, prev)
+		},
+		keyUsage: func(ctx *windows.CertContext) uint16 {
+			return intendedKeyUsage(encodingX509ASN, ctx)
+		},
+		parseX509: certContextToX509,
+		findChain: findCertChain,
+		duplicate: windows.CertDuplicateCertificateContext,
+		free:      windows.CertFreeCertificateContext,
+		now:       time.Now,
+	})
+	if err != nil {
+		return nil, err
 	}
+
+	closeStore = false
+	return &Key{
+		cert:  cert,
+		ctx:   ctx,
+		store: store,
+		chain: chain,
+	}, nil
 }
 
 // Key is a wrapper around the certificate store and context that uses it to
