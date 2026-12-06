@@ -316,8 +316,13 @@ func findMatchingIdentities(keychainType string, issuerCN string) ([]C.SecIdenti
 		return nil, nil, 0, fmt.Errorf("invalid keychain type: %s", keychainType)
 	}
 
-	// Restrict keychain search space
-	C.CFDictionaryAddValue(leafSearch, unsafe.Pointer(C.kSecMatchSearchList), unsafe.Pointer(keychainList))
+	// Restrict the keychain search space only when a specific keychain was
+	// requested. With "all" (the default), leave kSecMatchSearchList unset so
+	// that macOS also searches CryptoTokenKit tokens (Secure Enclave, smart
+	// cards), which are not part of the file-based keychain search list.
+	if keychainType == "login" || keychainType == "system" {
+		C.CFDictionaryAddValue(leafSearch, unsafe.Pointer(C.kSecMatchSearchList), unsafe.Pointer(keychainList))
+	}
 
 	var leafMatches C.CFTypeRef
 	if errno := C.SecItemCopyMatching(C.CFDictionaryRef(leafSearch), &leafMatches); errno != C.errSecSuccess {
